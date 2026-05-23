@@ -1,0 +1,589 @@
+<!doctype html>
+<html lang="en" class="h-full">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>AI Document Assistant</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ctext y='20' font-size='22'%3E%F0%9F%93%84%3C/text%3E%3C/svg%3E" />
+
+  <!-- Tailwind (Play CDN — fine for local demos; for prod we'd build a real CSS bundle) -->
+  <script src="https://cdn.tailwindcss.com?plugins=typography"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+          colors: {
+            ink: { 50: '#f7f8fa', 100: '#eef0f4', 200: '#dee3eb', 300: '#bcc4d2',
+                   400: '#8e98aa', 500: '#5d6a82', 600: '#404c63', 700: '#2c3548',
+                   800: '#1c2230', 900: '#11141d', 950: '#080a11' },
+            brand: { 500: '#7c5cff', 600: '#6a48f0', 700: '#5638d6' },
+          },
+        },
+      },
+    };
+  </script>
+
+  <!-- Fonts -->
+  <link rel="preconnect" href="https://rsms.me/" />
+  <link rel="stylesheet" href="https://rsms.me/inter/inter.css" />
+
+  <style>
+    html, body, #root { height: 100%; }
+    body { font-family: 'Inter', system-ui, sans-serif; }
+    .scroll-fade { mask-image: linear-gradient(180deg, transparent 0, #000 14px, #000 calc(100% - 14px), transparent 100%); }
+    .typing-dot {
+      animation: typing 1.2s infinite ease-in-out;
+    }
+    .typing-dot:nth-child(2) { animation-delay: .15s; }
+    .typing-dot:nth-child(3) { animation-delay: .3s; }
+    @keyframes typing {
+      0%, 80%, 100% { opacity: .25; transform: translateY(0); }
+      40% { opacity: 1; transform: translateY(-2px); }
+    }
+    .prose-tight p { margin: 0.25rem 0; }
+    .prose-tight ul { margin: 0.3rem 0; padding-left: 1.1rem; }
+    .prose-tight li { margin: 0.1rem 0; }
+    .prose-tight code {
+      background: rgba(124, 92, 255, 0.12);
+      padding: 1px 5px;
+      border-radius: 4px;
+      font-size: 0.9em;
+    }
+    /* Citation chip inline marker like [doc:foo.pdf p.1] */
+    .cite-chip { display: inline-flex; align-items: center; gap: 4px; padding: 0 6px;
+                 border-radius: 999px; font-size: 0.72rem; line-height: 1.4rem;
+                 background: rgba(124,92,255,.13); color: #7c5cff; margin: 0 1px; }
+  </style>
+
+  <!-- ESM import map: React 18 + helpers, no build step -->
+  <script type="importmap">
+    {
+      "imports": {
+        "react": "https://esm.sh/react@18.3.1",
+        "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+        "marked": "https://esm.sh/marked@14.1.3"
+      }
+    }
+  </script>
+</head>
+<body class="h-full bg-ink-50 text-ink-900 dark:bg-ink-950 dark:text-ink-100 antialiased">
+  <div id="root"></div>
+
+  <script type="module">
+    import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+    import { createRoot } from "react-dom/client";
+    import { marked } from "marked";
+
+    marked.setOptions({ breaks: true, gfm: true });
+
+    // ---------- API helper ----------
+    const API_BASE = ""; // same origin
+
+    async function api(path, opts = {}) {
+      const r = await fetch(API_BASE + path, opts);
+      if (!r.ok) {
+        let body = null;
+        try { body = await r.json(); } catch { /* ignore */ }
+        const msg = body?.error?.message || `${r.status} ${r.statusText}`;
+        const err = new Error(msg);
+        err.code = body?.error?.code;
+        err.status = r.status;
+        throw err;
+      }
+      return r;
+    }
+
+    // ---------- Inline citations: replace [doc:foo p.N] with chips ----------
+    function renderMarkdownWithCitations(text) {
+      const html = marked.parse(text || "");
+      // After markdown to HTML, swap citation markers for spans.
+      return html.replace(/\[doc:([^\s\]]+)\s+p\.(\d+)\]/g, (_, file, page) => {
+        return `<span class="cite-chip" title="${file} · p.${page}">📖 ${file} · p.${page}</span>`;
+      });
+    }
+
+    // ---------- Icons (tiny inline SVGs) ----------
+    const Icon = {
+      Send: () => React.createElement('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M5 12h14M13 5l7 7-7 7' })),
+      Upload: () => React.createElement('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M17 8l-5-5-5 5M12 3v12' })),
+      Trash: () => React.createElement('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M3 6h18M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2m3 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6h14z' })),
+      Doc: () => React.createElement('svg', { width: 16, height: 16, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z' }),
+        React.createElement('polyline', { points: '14 2 14 8 20 8' })),
+      Refresh: () => React.createElement('svg', { width: 14, height: 14, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M21 12a9 9 0 1 1-3-6.7L21 8M21 3v5h-5' })),
+      Spark: () => React.createElement('svg', { width: 18, height: 18, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round' },
+        React.createElement('path', { d: 'M12 3l1.6 4.4L18 9l-4.4 1.6L12 15l-1.6-4.4L6 9l4.4-1.6zM19 13l.8 2.2L22 16l-2.2.8L19 19l-.8-2.2L16 16l2.2-.8z' })),
+    };
+
+    // ---------- Topbar ----------
+    function Topbar({ health, onRefreshDocs }) {
+      return React.createElement('header', {
+        className: 'flex items-center justify-between px-5 py-3 border-b border-ink-200 dark:border-ink-800 bg-white/70 dark:bg-ink-900/60 backdrop-blur'
+      },
+        React.createElement('div', { className: 'flex items-center gap-2' },
+          React.createElement('div', { className: 'h-8 w-8 rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white' },
+            React.createElement(Icon.Spark)),
+          React.createElement('div', null,
+            React.createElement('h1', { className: 'font-semibold text-sm leading-tight' }, 'AI Document Assistant'),
+            React.createElement('p', { className: 'text-[11px] text-ink-500' }, 'RAG · grounded answers with citations'))),
+        React.createElement('div', { className: 'flex items-center gap-3 text-xs text-ink-500' },
+          health ? React.createElement('div', { className: 'flex items-center gap-2' },
+            React.createElement('span', { className: 'inline-block h-2 w-2 rounded-full bg-emerald-500' }),
+            React.createElement('span', null, `${health.llm_provider} · ${health.embedding_provider}`),
+            React.createElement('span', { className: 'text-ink-400' }, `· ${health.documents_indexed} chunks`)
+          ) : null,
+          React.createElement('button', {
+            onClick: onRefreshDocs,
+            className: 'px-2 py-1 rounded-md hover:bg-ink-100 dark:hover:bg-ink-800 flex items-center gap-1.5'
+          }, React.createElement(Icon.Refresh), 'Refresh')
+        )
+      );
+    }
+
+    // ---------- Document sidebar ----------
+    function DocumentList({ docs, selectedIds, onToggle, onDelete, onUpload, uploading }) {
+      const fileRef = useRef(null);
+      const [dragging, setDragging] = useState(false);
+
+      const onDrop = (e) => {
+        e.preventDefault();
+        setDragging(false);
+        const files = Array.from(e.dataTransfer.files).filter((f) => f.name.toLowerCase().endsWith('.pdf'));
+        if (files.length) onUpload(files);
+      };
+
+      return React.createElement('aside', { className: 'flex flex-col w-80 border-r border-ink-200 dark:border-ink-800 bg-white/40 dark:bg-ink-900/40' },
+        // Upload zone
+        React.createElement('div', { className: 'p-4 border-b border-ink-200 dark:border-ink-800' },
+          React.createElement('div', {
+            onDragOver: (e) => { e.preventDefault(); setDragging(true); },
+            onDragLeave: () => setDragging(false),
+            onDrop,
+            onClick: () => fileRef.current?.click(),
+            className: `cursor-pointer rounded-xl border-2 border-dashed transition-all p-4 text-center
+                        ${dragging ? 'border-brand-500 bg-brand-500/5' : 'border-ink-300 dark:border-ink-700 hover:border-brand-500/60'}`
+          },
+            React.createElement('div', { className: 'flex justify-center mb-2 text-ink-500' }, React.createElement(Icon.Upload)),
+            React.createElement('p', { className: 'text-sm font-medium' }, uploading ? 'Uploading…' : 'Drop PDFs here'),
+            React.createElement('p', { className: 'text-xs text-ink-500 mt-1' }, 'or click to choose files')
+          ),
+          React.createElement('input', {
+            ref: fileRef, type: 'file', accept: '.pdf', multiple: true,
+            className: 'hidden',
+            onChange: (e) => { const fs = Array.from(e.target.files || []); if (fs.length) onUpload(fs); e.target.value = ''; }
+          }),
+        ),
+        // Doc list
+        React.createElement('div', { className: 'flex-1 overflow-y-auto' },
+          React.createElement('div', { className: 'flex items-center justify-between px-4 pt-4 pb-2' },
+            React.createElement('h2', { className: 'text-[11px] font-semibold uppercase tracking-wider text-ink-500' }, 'Documents'),
+            docs.length > 0 ? React.createElement('span', { className: 'text-[11px] text-ink-500' }, `${docs.length}`) : null,
+          ),
+          docs.length === 0
+            ? React.createElement('p', { className: 'px-4 text-xs text-ink-500' }, 'No documents yet. Upload one to start asking questions.')
+            : React.createElement('ul', { className: 'px-2 pb-3 space-y-1' },
+                docs.map((d) => {
+                  const selected = selectedIds.includes(d.document_id);
+                  return React.createElement('li', { key: d.document_id },
+                    React.createElement('div', {
+                      className: `group flex items-start gap-2 rounded-lg p-2 cursor-pointer transition
+                                  ${selected ? 'bg-brand-500/10 ring-1 ring-brand-500/30' : 'hover:bg-ink-100 dark:hover:bg-ink-800/60'}`,
+                      onClick: () => onToggle(d.document_id),
+                      title: 'Click to scope chat to this document'
+                    },
+                      React.createElement('div', { className: 'text-ink-500 mt-0.5' }, React.createElement(Icon.Doc)),
+                      React.createElement('div', { className: 'flex-1 min-w-0' },
+                        React.createElement('div', { className: 'text-sm font-medium truncate' }, d.filename),
+                        React.createElement('div', { className: 'text-[11px] text-ink-500' },
+                          `${d.pages} pages · ${d.chunks} chunks`)),
+                      React.createElement('button', {
+                        onClick: (e) => { e.stopPropagation(); onDelete(d.document_id); },
+                        className: 'opacity-0 group-hover:opacity-100 text-ink-400 hover:text-rose-500 transition',
+                        title: 'Delete document'
+                      }, React.createElement(Icon.Trash))
+                    )
+                  );
+                })
+              )
+        ),
+        // Footer hint
+        selectedIds.length > 0
+          ? React.createElement('div', { className: 'p-3 text-[11px] text-ink-500 border-t border-ink-200 dark:border-ink-800' },
+              `Chat scoped to ${selectedIds.length} document(s). Click again to clear.`)
+          : null
+      );
+    }
+
+    // ---------- Citation card ----------
+    function CitationCard({ c, idx }) {
+      const [open, setOpen] = useState(false);
+      return React.createElement('div', {
+        className: 'rounded-lg border border-ink-200 dark:border-ink-700 bg-white dark:bg-ink-900 px-3 py-2 text-xs'
+      },
+        React.createElement('div', { className: 'flex items-center justify-between gap-2' },
+          React.createElement('div', { className: 'flex items-center gap-2 min-w-0' },
+            React.createElement('span', { className: 'inline-flex h-5 w-5 items-center justify-center rounded bg-brand-500/15 text-brand-600 font-mono text-[10px]' }, idx + 1),
+            React.createElement('span', { className: 'font-medium truncate' }, c.filename),
+            c.page ? React.createElement('span', { className: 'text-ink-500' }, `· p.${c.page}`) : null
+          ),
+          React.createElement('div', { className: 'flex items-center gap-2 shrink-0' },
+            React.createElement('span', { className: 'text-ink-500' }, `score ${c.score.toFixed(3)}`),
+            React.createElement('button', {
+              onClick: () => setOpen((v) => !v),
+              className: 'text-ink-500 hover:text-brand-600'
+            }, open ? 'hide' : 'snippet')
+          )
+        ),
+        open ? React.createElement('p', { className: 'mt-2 text-ink-700 dark:text-ink-300 leading-relaxed' }, c.snippet) : null
+      );
+    }
+
+    // ---------- Message bubble ----------
+    function Message({ m }) {
+      const isUser = m.role === 'user';
+      const html = useMemo(() => renderMarkdownWithCitations(m.content || ''), [m.content]);
+      return React.createElement('div', { className: `flex gap-3 ${isUser ? 'justify-end' : ''}` },
+        !isUser ? React.createElement('div', {
+          className: 'h-8 w-8 rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white shrink-0'
+        }, React.createElement(Icon.Spark)) : null,
+        React.createElement('div', { className: `max-w-[calc(100%-4rem)] ${isUser ? 'order-1' : ''}` },
+          React.createElement('div', {
+            className: `rounded-2xl px-4 py-2.5 ${isUser
+              ? 'bg-brand-600 text-white rounded-br-md'
+              : 'bg-white dark:bg-ink-900 border border-ink-200 dark:border-ink-800 rounded-bl-md'}`,
+          },
+            (m.streaming && !m.content) ? React.createElement('div', { className: 'flex items-center gap-1.5 h-5 px-1' },
+              React.createElement('span', { className: 'typing-dot h-1.5 w-1.5 rounded-full bg-ink-400' }),
+              React.createElement('span', { className: 'typing-dot h-1.5 w-1.5 rounded-full bg-ink-400' }),
+              React.createElement('span', { className: 'typing-dot h-1.5 w-1.5 rounded-full bg-ink-400' }),
+            ) : React.createElement('div', { className: 'prose-tight prose-sm max-w-none text-sm leading-relaxed', dangerouslySetInnerHTML: { __html: html } })
+          ),
+          m.citations && m.citations.length > 0
+            ? React.createElement('div', { className: 'mt-2 space-y-1.5' },
+                React.createElement('div', { className: 'text-[11px] uppercase tracking-wider text-ink-500 font-semibold' }, 'Sources'),
+                m.citations.map((c, i) => React.createElement(CitationCard, { key: c.chunk_id, c, idx: i }))
+              )
+            : null,
+          m.error ? React.createElement('div', { className: 'mt-2 text-xs text-rose-600' }, m.error) : null,
+        ),
+        isUser ? React.createElement('div', {
+          className: 'h-8 w-8 rounded-lg bg-ink-200 dark:bg-ink-800 flex items-center justify-center text-ink-700 dark:text-ink-300 text-sm font-medium shrink-0'
+        }, 'You') : null,
+      );
+    }
+
+    // ---------- Chat composer ----------
+    function Composer({ onSend, disabled, streamOn, setStreamOn }) {
+      const [q, setQ] = useState('');
+      const onSubmit = (e) => {
+        e?.preventDefault?.();
+        const t = q.trim();
+        if (!t || disabled) return;
+        onSend(t);
+        setQ('');
+      };
+      return React.createElement('form', {
+        onSubmit,
+        className: 'border-t border-ink-200 dark:border-ink-800 bg-white/70 dark:bg-ink-900/60 backdrop-blur p-4'
+      },
+        React.createElement('div', { className: 'flex items-end gap-2' },
+          React.createElement('div', { className: 'flex-1 relative' },
+            React.createElement('textarea', {
+              rows: 1,
+              value: q,
+              placeholder: 'Ask anything about your documents…',
+              onChange: (e) => setQ(e.target.value),
+              onKeyDown: (e) => { if (e.key === 'Enter' && !e.shiftKey) onSubmit(e); },
+              className: 'w-full resize-none rounded-xl border border-ink-200 dark:border-ink-700 bg-white dark:bg-ink-950 px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-brand-500/40 max-h-48',
+              style: { minHeight: 44 },
+            }),
+          ),
+          React.createElement('label', {
+            className: 'flex items-center gap-2 text-xs text-ink-500 select-none px-2 py-2.5 cursor-pointer'
+          },
+            React.createElement('input', {
+              type: 'checkbox', checked: streamOn,
+              onChange: (e) => setStreamOn(e.target.checked),
+              className: 'accent-brand-600'
+            }),
+            'stream'
+          ),
+          React.createElement('button', {
+            type: 'submit', disabled,
+            className: 'h-11 px-4 rounded-xl bg-brand-600 hover:bg-brand-700 text-white text-sm font-medium disabled:opacity-40 disabled:cursor-not-allowed flex items-center gap-1.5'
+          }, React.createElement(Icon.Send), 'Send'),
+        ),
+        React.createElement('p', { className: 'mt-2 text-[11px] text-ink-500' },
+          'Answers are grounded in your uploaded PDFs. Citations show which chunk supported each claim.'
+        )
+      );
+    }
+
+    // ---------- SSE parser (handles event: + data: lines) ----------
+    async function* readSSE(response) {
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        let idx;
+        while ((idx = buffer.indexOf('\n\n')) >= 0) {
+          const block = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 2);
+          let event = 'message', data = '';
+          for (const line of block.split('\n')) {
+            if (line.startsWith('event: ')) event = line.slice(7).trim();
+            else if (line.startsWith('data: ')) data += line.slice(6);
+          }
+          if (data) {
+            try { yield { event, data: JSON.parse(data) }; }
+            catch { yield { event, data }; }
+          }
+        }
+      }
+    }
+
+    // ---------- Toast ----------
+    function Toast({ msg, kind = 'info' }) {
+      if (!msg) return null;
+      const color = kind === 'error' ? 'bg-rose-600' : 'bg-ink-800';
+      return React.createElement('div', {
+        className: `fixed bottom-4 left-1/2 -translate-x-1/2 ${color} text-white text-xs px-3 py-2 rounded-lg shadow-lg z-50`
+      }, msg);
+    }
+
+    // ---------- Main App ----------
+    function App() {
+      const [docs, setDocs] = useState([]);
+      const [selectedIds, setSelectedIds] = useState([]);
+      const [messages, setMessages] = useState([]);
+      const [sessionId, setSessionId] = useState(null);
+      const [sending, setSending] = useState(false);
+      const [uploading, setUploading] = useState(false);
+      const [streamOn, setStreamOn] = useState(true);
+      const [health, setHealth] = useState(null);
+      const [toast, setToast] = useState(null);
+      const scrollerRef = useRef(null);
+
+      const flash = (msg, kind = 'info') => {
+        setToast({ msg, kind });
+        setTimeout(() => setToast(null), 3500);
+      };
+
+      const refreshHealth = useCallback(async () => {
+        try {
+          const r = await api('/health');
+          setHealth(await r.json());
+        } catch (e) { /* ignore */ }
+      }, []);
+
+      const refreshDocs = useCallback(async () => {
+        try {
+          const r = await api('/documents');
+          const body = await r.json();
+          setDocs(body.documents || []);
+        } catch (e) { flash(`Failed to load documents: ${e.message}`, 'error'); }
+      }, []);
+
+      useEffect(() => {
+        refreshHealth();
+        refreshDocs();
+      }, [refreshHealth, refreshDocs]);
+
+      useEffect(() => {
+        if (scrollerRef.current) scrollerRef.current.scrollTop = scrollerRef.current.scrollHeight;
+      }, [messages]);
+
+      const toggleSelected = (id) => setSelectedIds((prev) =>
+        prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+      );
+
+      const handleUpload = async (files) => {
+        setUploading(true);
+        const fd = new FormData();
+        for (const f of files) fd.append('files', f);
+        try {
+          const r = await api('/upload', { method: 'POST', body: fd });
+          const body = await r.json();
+          flash(`Indexed ${body.documents.length} document(s).`);
+          await refreshDocs();
+          await refreshHealth();
+        } catch (e) {
+          flash(`Upload failed: ${e.message}`, 'error');
+        } finally {
+          setUploading(false);
+        }
+      };
+
+      const handleDelete = async (id) => {
+        try {
+          await api(`/documents/${id}`, { method: 'DELETE' });
+          flash('Document removed.');
+          await refreshDocs();
+          await refreshHealth();
+          setSelectedIds((prev) => prev.filter((x) => x !== id));
+        } catch (e) {
+          flash(`Delete failed: ${e.message}`, 'error');
+        }
+      };
+
+      const handleSend = async (question) => {
+        setSending(true);
+        const userMsg = { role: 'user', content: question };
+        const assistantMsg = { role: 'assistant', content: '', streaming: true, citations: [] };
+        setMessages((prev) => [...prev, userMsg, assistantMsg]);
+
+        const payload = {
+          question,
+          session_id: sessionId || undefined,
+          document_ids: selectedIds.length ? selectedIds : undefined,
+          stream: streamOn,
+        };
+
+        try {
+          if (streamOn) {
+            const resp = await fetch(API_BASE + '/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            if (!resp.ok) {
+              const err = await resp.json().catch(() => ({}));
+              throw new Error(err?.error?.message || `${resp.status}`);
+            }
+            for await (const { event, data } of readSSE(resp)) {
+              if (event === 'citations') {
+                setMessages((prev) => updateLast(prev, { citations: data.citations || [] }));
+              } else if (event === 'token') {
+                setMessages((prev) => appendToken(prev, data.text || ''));
+              } else if (event === 'done') {
+                setMessages((prev) => updateLast(prev, { streaming: false, content: data.answer || lastContent(prev) }));
+                if (data.session_id) setSessionId(data.session_id);
+              } else if (event === 'error') {
+                setMessages((prev) => updateLast(prev, { streaming: false, error: data.message || 'Stream error' }));
+              }
+            }
+          } else {
+            const r = await api('/chat', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(payload),
+            });
+            const body = await r.json();
+            setSessionId(body.session_id);
+            setMessages((prev) => updateLast(prev, {
+              streaming: false,
+              content: body.answer,
+              citations: body.citations || [],
+            }));
+          }
+        } catch (e) {
+          setMessages((prev) => updateLast(prev, { streaming: false, error: e.message }));
+          flash(`Chat failed: ${e.message}`, 'error');
+        } finally {
+          setSending(false);
+        }
+      };
+
+      const handleNewChat = async () => {
+        if (sessionId) {
+          try { await api(`/chat/${sessionId}`, { method: 'DELETE' }); } catch { /* ignore */ }
+        }
+        setSessionId(null);
+        setMessages([]);
+      };
+
+      return React.createElement('div', { className: 'h-full flex flex-col' },
+        React.createElement(Topbar, { health, onRefreshDocs: () => { refreshDocs(); refreshHealth(); } }),
+        React.createElement('div', { className: 'flex flex-1 min-h-0' },
+          React.createElement(DocumentList, {
+            docs, selectedIds, onToggle: toggleSelected, onDelete: handleDelete,
+            onUpload: handleUpload, uploading,
+          }),
+          React.createElement('main', { className: 'flex-1 flex flex-col min-w-0' },
+            React.createElement('div', { className: 'flex items-center justify-between px-5 py-2 border-b border-ink-200 dark:border-ink-800 text-xs text-ink-500' },
+              React.createElement('div', null,
+                sessionId ? `Session ${sessionId.slice(0, 8)}…` : 'No active session',
+                selectedIds.length ? ` · scoped to ${selectedIds.length} doc(s)` : ''
+              ),
+              React.createElement('button', {
+                onClick: handleNewChat,
+                className: 'hover:text-brand-600'
+              }, '+ New chat')
+            ),
+            React.createElement('div', { ref: scrollerRef, className: 'flex-1 overflow-y-auto p-5 scroll-fade' },
+              messages.length === 0
+                ? React.createElement(EmptyState, { hasDocs: docs.length > 0 })
+                : React.createElement('div', { className: 'max-w-3xl mx-auto space-y-5' },
+                    messages.map((m, i) => React.createElement(Message, { key: i, m }))
+                  )
+            ),
+            React.createElement(Composer, {
+              onSend: handleSend,
+              disabled: sending,
+              streamOn, setStreamOn,
+            }),
+          )
+        ),
+        React.createElement(Toast, { msg: toast?.msg, kind: toast?.kind })
+      );
+    }
+
+    // ---------- Empty state ----------
+    function EmptyState({ hasDocs }) {
+      const samples = hasDocs
+        ? ['Summarise the document', 'What are the key risks?', 'List the main findings']
+        : ['Upload a PDF using the panel on the left', 'Then ask any question about it'];
+      return React.createElement('div', { className: 'h-full flex items-center justify-center' },
+        React.createElement('div', { className: 'max-w-md text-center' },
+          React.createElement('div', { className: 'inline-flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-brand-500 to-brand-700 text-white mb-4' },
+            React.createElement(Icon.Spark)),
+          React.createElement('h2', { className: 'text-lg font-semibold' }, hasDocs ? 'Ask anything' : 'Upload a document to start'),
+          React.createElement('p', { className: 'text-sm text-ink-500 mt-1' },
+            hasDocs ? 'Answers are grounded in your PDFs. Click a doc to scope the chat.' : 'PDF only, up to 25 MB per file.'),
+          React.createElement('div', { className: 'mt-5 grid gap-2' },
+            samples.map((s, i) => React.createElement('div', {
+              key: i,
+              className: 'text-sm px-3 py-2 rounded-lg border border-ink-200 dark:border-ink-800 bg-white/60 dark:bg-ink-900/50'
+            }, s))
+          )
+        )
+      );
+    }
+
+    // ---------- helpers ----------
+    function updateLast(prev, patch) {
+      if (prev.length === 0) return prev;
+      const next = prev.slice();
+      const last = { ...next[next.length - 1], ...patch };
+      next[next.length - 1] = last;
+      return next;
+    }
+    function appendToken(prev, t) {
+      if (prev.length === 0) return prev;
+      const next = prev.slice();
+      const last = { ...next[next.length - 1] };
+      last.content = (last.content || '') + t;
+      next[next.length - 1] = last;
+      return next;
+    }
+    function lastContent(prev) {
+      if (prev.length === 0) return '';
+      return prev[prev.length - 1].content || '';
+    }
+
+    createRoot(document.getElementById('root')).render(React.createElement(App));
+  </script>
+</body>
+</html>

@@ -1,0 +1,54 @@
+name: ai-doc-assistant
+
+# Local dev stack.
+# - `api`     : the FastAPI service
+# - `ollama`  : optional local LLM (enabled with `--profile ollama`)
+#
+# Run paid (OpenAI):
+#   cp .env.example .env  # edit OPENAI_API_KEY
+#   docker compose up --build
+#
+# Run free (Ollama):
+#   docker compose --profile ollama up --build
+#   docker compose exec ollama ollama pull llama3.2
+#   # then in .env set: LLM_PROVIDER=ollama, OLLAMA_BASE_URL=http://ollama:11434
+
+services:
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: ai-doc-assistant:latest
+    container_name: ai-doc-assistant
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Reachable inside compose network
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+    ports:
+      - "${PORT:-8000}:8000"
+    volumes:
+      - chroma-data:/app/data/chroma
+      - hf-cache:/home/app/.cache
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-doc-ollama
+    profiles: ["ollama"]
+    restart: unless-stopped
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+
+volumes:
+  chroma-data:
+  hf-cache:
+  ollama-data:
